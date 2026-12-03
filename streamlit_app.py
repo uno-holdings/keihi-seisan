@@ -98,41 +98,51 @@ routeはtype=travelのみ記入（例:品川→熱海）。type=otherはnull。�
 品目・説明が不明な場合はdescriptionを「不明」とする。科目が判断できない場合はcategoryを「諸経費」とする。
 JSON配列のみ返してください。"""
 
-    # PDFは最初のページを画像に変換してから送信
+    # PDFは各ページを画像に変換して送信（最大5ページ。2ページ目以降の領収書も拾う）
     if ext == '.pdf':
         pdf_doc = fitz.open(stream=file_bytes, filetype="pdf")
-        page = pdf_doc[0]  # 1ページ目
-        mat = fitz.Matrix(1.5, 1.5)  # サイズ削減のため解像度を下げる
-        pix = page.get_pixmap(matrix=mat)
-        img_bytes = pix.tobytes("jpeg", jpg_quality=85)  # PNGよりJPEGの方が大幅に小さい
-        img_data = base64.standard_b64encode(img_bytes).decode('utf-8')
-        content_block = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": img_data}}
+        content_blocks = []
+        for page in list(pdf_doc)[:5]:
+            pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5))  # サイズ削減のため解像度を下げる
+            img_bytes = pix.tobytes("jpeg", jpg_quality=85)  # PNGよりJPEGの方が大幅に小さい
+            content_blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                   "data": base64.standard_b64encode(img_bytes).decode('utf-8')}})
         pdf_doc.close()
     else:
-        content_block = {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_data}}
+        content_blocks = [{"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_data}}]
 
-    resp = client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=512,
-        messages=[{"role": "user", "content": [
-            content_block,
-            {"type": "text", "text": prompt}
-        ]}]
-    )
+    # JSON解析に失敗した場合は1回だけ再試行する
+    last_err = None
+    for _ in range(2):
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=4096,  # 512だと領収書が多い画像で出力が途中で切れ、JSONが壊れていた
+            messages=[{"role": "user", "content": content_blocks + [{"type": "text", "text": prompt}]}]
+        )
+        if resp.stop_reason == 'max_tokens':
+            last_err = ValueError("出力が上限で途中終了しました")
+            continue
+        try:
+            return _parse_items(resp.content[0].text)
+        except (json.JSONDecodeError, ValueError) as e:
+            last_err = e
+    raise last_err
 
-    text = resp.content[0].text.strip()
-    if '```' in text:
-        for part in text.split('```'):
-            part = part.strip()
-            if part.startswith('json'):
-                part = part[4:].strip()
-            try:
-                result = json.loads(part)
-                return result if isinstance(result, list) else [result]
-            except Exception:
-                continue
-    result = json.loads(text)
-    return result if isinstance(result, list) else [result]
+
+def _parse_items(text: str) -> list:
+    """モデル出力からJSON配列を取り出す。前置き・後置きの文章やコードブロックがあっても読めるようにする"""
+    text = (text or '').strip()
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r'[\[{]', text):
+        try:
+            result, _ = decoder.raw_decode(text[m.start():])
+        except json.JSONDecodeError:
+            continue
+        items = result if isinstance(result, list) else [result]
+        items = [it for it in items if isinstance(it, dict)]
+        if items:
+            return items
+    raise json.JSONDecodeError("領収書データ(JSON)が見つかりません", text, 0)
 
 
 # ─────────────────────────────────────────────
@@ -436,6 +446,11 @@ if st.button("⚡ Excel経費精算書を作成する", disabled=not (api_key an
             mime="application/zip",
         )
         st.caption("ZIP内の領収書は「タブ名＋No_摘要」にリネーム済（例: 旅費交通費1_新幹線）")
+        unnamed = [src_files[k]['name'] for k in sorted(src_files)
+                   if not any(it.get('_src') == k for it in travel_items + other_items)]
+        if unnamed:
+            st.warning("⚠️ 次のファイルは読み取りに失敗したため、No付きの名前にできず「未分類_」で出力しています。"
+                       "画像を撮り直すか、再実行してください:\n- " + "\n- ".join(unnamed))
         st.download_button(
             label="📄 Excelのみダウンロード",
             data=excel_bytes,
