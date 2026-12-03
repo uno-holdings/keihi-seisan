@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from openpyxl import load_workbook
 from copy import copy
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF（"import fitz" は非推奨で将来削除予定）
+from PIL import Image, ImageOps
 # ─────────────────────────────────────────────
 # ページ設定
 # ─────────────────────────────────────────────
@@ -109,7 +110,9 @@ JSON配列のみ返してください。"""
                                    "data": base64.standard_b64encode(img_bytes).decode('utf-8')}})
         pdf_doc.close()
     else:
-        content_blocks = [{"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_data}}]
+        img_bytes = _prepare_image(file_bytes)
+        content_blocks = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                           "data": base64.standard_b64encode(img_bytes).decode('utf-8')}}]
 
     # JSON解析に失敗した場合は1回だけ再試行する
     last_err = None
@@ -129,6 +132,51 @@ JSON配列のみ返してください。"""
     raise last_err
 
 
+def _prepare_image(file_bytes: bytes) -> bytes:
+    """API上限(1枚5MB・8000px)を超えないよう縮小し、スマホ写真の回転(EXIF)を補正してJPEGに統一する。
+    拡張子と中身が違う画像(.jpgの中身がPNG等)でもmedia type不一致エラーにならない"""
+    img = Image.open(io.BytesIO(file_bytes))
+    img = ImageOps.exif_transpose(img)
+    if img.mode != 'RGB':
+        img = img.convert('RGB')
+    img.thumbnail((2400, 2400))
+    out = io.BytesIO()
+    img.save(out, format='JPEG', quality=85)
+    return out.getvalue()
+
+
+def _normalize_item(d: dict) -> dict:
+    """AIの出力の揺れをそろえる（金額の文字列・日付の書式・"null"文字列など）"""
+    amt = d.get('amount')
+    if isinstance(amt, str):
+        digits = re.sub(r'[^\d.\-]', '', amt.translate(str.maketrans('０１２３４５６７８９', '0123456789')))
+        try:
+            amt = float(digits) if digits else 0
+        except ValueError:
+            amt = 0
+    if isinstance(amt, float) and amt.is_integer():
+        amt = int(amt)
+    d['amount'] = amt if isinstance(amt, (int, float)) else 0
+
+    date = d.get('date')
+    if date is not None and not isinstance(date, str):
+        date = str(date)
+    if date:
+        m = re.search(r'(\d{4})\D+(\d{1,2})\D+(\d{1,2})', date)
+        date = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else date
+    d['date'] = date or None
+
+    for k in ('route', 'description', 'category', 'type'):
+        v = d.get(k)
+        if v is None or (isinstance(v, str) and v.strip().lower() in ('', 'null', 'none')):
+            d[k] = None
+        elif not isinstance(v, str):
+            d[k] = str(v)
+    d['description'] = d.get('description') or '不明'
+    d['category'] = d.get('category') or '諸経費'
+    return d
+
+
 def _parse_items(text: str) -> list:
     """モデル出力からJSON配列を取り出す。前置き・後置きの文章やコードブロックがあっても読めるようにする"""
     text = (text or '').strip()
@@ -139,7 +187,7 @@ def _parse_items(text: str) -> list:
         except json.JSONDecodeError:
             continue
         items = result if isinstance(result, list) else [result]
-        items = [it for it in items if isinstance(it, dict)]
+        items = [_normalize_item(it) for it in items if isinstance(it, dict)]
         if items:
             return items
     raise json.JSONDecodeError("領収書データ(JSON)が見つかりません", text, 0)
@@ -157,6 +205,12 @@ def write_sheet(ws, items: list, data_start: int, data_end: int, has_route: bool
     extra = max(0, len(items) - available)
     if extra > 0:
         ws.insert_rows(data_end + 1, extra)
+        # 挿入した行はopenpyxlだと書式が空になるため、1行目のデータ行の罫線・書式をコピー
+        for r in range(data_end + 1, data_end + extra + 1):
+            for c in range(1, 12):
+                ws.cell(row=r, column=c)._style = copy(ws.cell(row=data_start, column=c)._style)
+            if ws.row_dimensions[data_start].height:
+                ws.row_dimensions[r].height = ws.row_dimensions[data_start].height
         data_end += extra
 
     # データ行をクリア
@@ -341,7 +395,7 @@ if uploaded_files:
                 oversized_files.append((f.name, file_size))
                 st.error(f"⚠️ `{f.name}`\nサイズ超過 ({file_size / 1024 / 1024:.1f}MB) — {MAX_FILE_SIZE_MB}MB以下にしてください")
             elif ext in ['.jpg', '.jpeg', '.png', '.gif', '.webp']:
-                st.image(f, caption=f.name, use_container_width=True)
+                st.image(f, caption=f.name, width='stretch')
             else:
                 st.markdown(f"📄 `{f.name}`")
     if oversized_files:
@@ -382,7 +436,7 @@ if st.button("⚡ Excel経費精算書を作成する", disabled=not (api_key an
             for data in items:
                 amt = data.get('amount', 0)
                 amt_str = f"¥{int(amt):,}" if isinstance(amt, (int, float)) and amt else "¥0"
-                log_line = f"✅ {uploaded_file.name}\n   → {data.get('date', '日付不明')} | {data.get('category', '不明')} | {amt_str}"
+                log_line = f"✅ {uploaded_file.name}\n   → {data.get('date') or '日付不明'} | {data.get('category') or '不明'} | {amt_str}"
                 if data.get('route'):
                     log_line += f" | {data.get('route')}"
                 log_lines.append(log_line)
@@ -444,6 +498,7 @@ if st.button("⚡ Excel経費精算書を作成する", disabled=not (api_key an
             data=zip_bytes,
             file_name=f"{today_str}経費精算.zip",
             mime="application/zip",
+            on_click="ignore",  # クリックで画面が再実行されて結果が消えるのを防ぐ
         )
         st.caption("ZIP内の領収書は「タブ名＋No_摘要」にリネーム済（例: 旅費交通費1_新幹線）")
         unnamed = [src_files[k]['name'] for k in sorted(src_files)
@@ -456,6 +511,7 @@ if st.button("⚡ Excel経費精算書を作成する", disabled=not (api_key an
             data=excel_bytes,
             file_name=excel_name,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            on_click="ignore",
         )
 
     except Exception as e:
